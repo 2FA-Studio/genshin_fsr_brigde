@@ -87,6 +87,17 @@ jobs:
               run: |
                   ./tools/Update-UpstreamComponents.ps1 -Component OptiScaler
                   ./tools/Update-UpstreamComponents.ps1 -Component FfxSdk
+                  # Update-FfxSdk 对可选 LICENSE 候选 URL 的 404 被 catch 吞掉后，curl 会留下非零 $LASTEXITCODE。
+                  # 显式断言预期运行时已落盘后归零，避免误判本步失败。
+                  foreach ($expectedFile in @(
+                      'SharedResources\OptiScaler\runtime\OptiScaler.dll'
+                      'SharedResources\OptiScaler\runtime\amd_fidelityfx_framegeneration_dx12.dll'
+                      'SharedResources\AMD\amd_fidelityfx_upscaler_dx12.dll'
+                  ))
+                  {
+                      if (-not (Test-Path -LiteralPath $expectedFile -PathType Leaf)) { throw "Missing upstream runtime: $expectedFile" }
+                  }
+                  $global:LASTEXITCODE = 0
 
                   $feedback = 'assets\FpsUnlockPackage\Feedback.txt'
                   if (-not (Test-Path -LiteralPath $feedback -PathType Leaf))
