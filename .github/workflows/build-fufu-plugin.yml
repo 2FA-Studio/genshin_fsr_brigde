@@ -1,0 +1,292 @@
+name: Build Fufu Graphics Plugin
+
+on:
+    workflow_dispatch:
+        inputs:
+            publish_release:
+                description: Publish the verified ZIP and both Lua installers to GitHub Releases
+                required: true
+                type: boolean
+                default: false
+            release_tag:
+                description: Release tag matching the package version (for example v3.0.0)
+                required: false
+                type: string
+            release_notes:
+                description: Release notes (Markdown)
+                required: false
+                type: string
+
+permissions:
+    contents: read
+
+jobs:
+    build:
+        runs-on: windows-latest
+        outputs:
+            archive: ${{ steps.verify.outputs.archive }}
+        defaults:
+            run:
+                shell: pwsh
+        steps:
+            - name: Check out source
+              uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            # 2026-12-27：Bridge 的 CMake 允许缺头时关闭 NGX、DLSS-G 或原生帧生成，发布前必须逐项检查。
+            - name: Prepare FidelityFX SDK and verify NGX and Streamline headers
+              run: |
+                  ./tools/Fetch-NgxHeaders.ps1 -Verify
+                  git clone --depth 1 https://github.com/optiscaler/OptiScaler.git OptiScaler-src
+                  if ($LASTEXITCODE -ne 0) { throw 'OptiScaler clone failed' }
+                  git -C OptiScaler-src submodule update --init --depth 1 -- external/FidelityFX-SDK-v2
+                  if ($LASTEXITCODE -ne 0) { throw 'FidelityFX SDK checkout failed' }
+
+                  $kit = 'OptiScaler-src/external/FidelityFX-SDK-v2/Kits/FidelityFX'
+                  $headers = @(
+                      "$kit/api/include/ffx_api.h"
+                      "$kit/api/include/dx12/ffx_api_dx12.h"
+                      "$kit/upscalers/include/ffx_upscale.h"
+                      "$kit/framegeneration/include/ffx_framegeneration.h"
+                      "$kit/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
+                      'Dx11FsrBridge/third_party/streamline/sl.h'
+                      'Dx11FsrBridge/third_party/streamline/sl_dlss_g.h'
+                  )
+                  foreach ($header in $headers)
+                  {
+                      if (-not (Test-Path -LiteralPath $header -PathType Leaf)) { throw "Missing header: $header" }
+                  }
+
+            - name: Verify DirectStorage 1.3.0 runtime from NuGet
+              run: |
+                  $package = Join-Path $env:RUNNER_TEMP 'Microsoft.Direct3D.DirectStorage.1.3.0.zip'
+                  $extract = Join-Path $env:RUNNER_TEMP 'dstorage-nupkg'
+                  $base = 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.directstorage/1.3.0'
+                  Invoke-WebRequest -Uri "$base/microsoft.direct3d.directstorage.1.3.0.nupkg" -OutFile $package
+                  Expand-Archive -LiteralPath $package -DestinationPath $extract
+                  $dest = 'TextureLoader\third_party\dstorage\bin\x64'
+                  New-Item -ItemType Directory -Force -Path $dest | Out-Null
+                  $expected = @{
+                      'dstorage.dll' = 'CAE65787F61514BEC6F012F44546E68B19E39D8854A9AB52AF813370D44B272A'
+                      'dstoragecore.dll' = 'CF85B19A92A8276F8BACA0DB9BBCD60735BAD50768DEB303D310E84D5F4FDD11'
+                  }
+                  foreach ($name in $expected.Keys)
+                  {
+                      $src = Join-Path $extract "native\bin\x64\$name"
+                      $sha = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+                      if ($sha -ne $expected[$name]) { throw "DirectStorage SHA-256 mismatch: $name ($sha)" }
+                      $version = (Get-Item -LiteralPath $src).VersionInfo.FileVersion
+                      if ($version -notlike '1.3.2506.2501*') { throw "Unexpected $name version: $version" }
+                      Copy-Item -LiteralPath $src -Destination $dest -Force
+                  }
+
+            - name: Prepare OptiScaler and AMD runtimes and feedback instructions
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+              run: |
+                  ./tools/Update-UpstreamComponents.ps1 -Component OptiScaler
+                  ./tools/Update-UpstreamComponents.ps1 -Component FfxSdk
+
+                  $feedback = 'assets\FpsUnlockPackage\Feedback.txt'
+                  if (-not (Test-Path -LiteralPath $feedback -PathType Leaf))
+                  {
+                      New-Item -ItemType Directory -Force -Path 'assets\FpsUnlockPackage' | Out-Null
+                      @(
+                          "项目仓库：https://github.com/$env:GITHUB_REPOSITORY"
+                          '遇到问题时请保留 payload/Bridge/Dx11FsrBridge.log 及相关组件日志，再到 GitHub Issues 提交反馈。'
+                      ) | Set-Content -LiteralPath $feedback -Encoding UTF8
+                  }
+
+            - name: Build plugin and run all three Windows tests
+              run: |
+                  $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+                  $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                      -property installationPath
+                  if (-not $vs) { throw 'Visual Studio C++ tools not found' }
+                  $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+                  $configure = 'cmake -S FufuGraphicsPlugin -B build-fufu-tests -G Ninja ' +
+                      '-DCMAKE_BUILD_TYPE=Release -DFUFU_BUILD_TESTS=ON'
+                  & cmd.exe /d /c "call `"$vcvars`" && $configure && cmake --build build-fufu-tests"
+                  if ($LASTEXITCODE -ne 0) { throw 'Fufu test build failed' }
+
+                  ctest --test-dir build-fufu-tests --output-on-failure --no-tests=error | Tee-Object -Variable report
+                  if ($LASTEXITCODE -ne 0) { throw "CTest failed ($LASTEXITCODE)" }
+                  foreach ($test in @('FufuPluginLogicTest', 'FufuPathOrderTest', 'FufuReshadeConfigTest'))
+                  {
+                      $pattern = "^\s*\d+/\d+\s+Test\s+#\d+:\s+$test\s+\.+\s+Passed\b"
+                      if (@(@($report) -cmatch $pattern).Count -ne 1)
+                      {
+                          throw "Expected one Passed result for $test"
+                      }
+                  }
+
+            - name: Check packaging script with Windows PowerShell 5.1
+              shell: powershell
+              run: |
+                  $file = (Resolve-Path -LiteralPath './Build-OnlineInstaller.ps1').Path
+                  $tokens = $null
+                  $errors = $null
+                  $null = [Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+                  if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+
+            - name: Build plugin ZIP and verify Bridge compile definitions
+              run: |
+                  ./Build-OnlineInstaller.ps1 -Configuration Release -FufuOnly -GithubOnly
+                  # 仅凭 sl.interposer.dll 无法排除主文件中同名的兼容性检查。
+                  $ninja = Get-Content -LiteralPath 'build-package-bridge/build.ninja' -Raw -Encoding UTF8
+                  foreach ($flag in @('DX11FSRBRIDGE_ENABLE_NGX=1', 'DX11FSRBRIDGE_ENABLE_DLSSG=1',
+                          'DX11FSRBRIDGE_HAS_FFX_FRAMEGEN=1'))
+                  {
+                      if ($ninja -cnotmatch "(?m)^\s*DEFINES = .*(?:-D|/D)$flag(?:\s|$)")
+                      {
+                          throw "Missing Bridge compile definition: $flag"
+                      }
+                  }
+
+            - name: Verify published files, versions and compiled backends in the ZIP
+              id: verify
+              env:
+                  PUBLISH_RELEASE: ${{ inputs.publish_release }}
+                  RELEASE_TAG: ${{ inputs.release_tag }}
+              run: |
+                  $archives = @(Get-ChildItem -Path 'dist/github-release/FSR-Bridge-Plugin.v*.zip' -File -Force)
+                  if ($archives.Count -ne 1) { throw "Expected one plugin ZIP, found $($archives.Count)" }
+                  $archive = $archives[0]
+                  $out = Join-Path $env:RUNNER_TEMP 'fufu-verify'
+                  [IO.Compression.ZipFile]::ExtractToDirectory($archive.FullName, $out)
+                  foreach ($file in Get-ChildItem -LiteralPath $out -Recurse -File -Force)
+                  {
+                      if ($file.Name -like 'nvngx_dlss*.dll' -or $file.Name -like 'sl.*.dll' -or
+                          $file.Name -ieq 'ReShade64.dll' -or $file.Name -like 'amd_fidelityfx*_vk.dll' -or
+                          $file.Extension -in @('.log', '.dmp', '.bak', '.tmp'))
+                      {
+                          throw "Forbidden ZIP member: $($file.FullName)"
+                      }
+                  }
+
+                  $required = @(
+                      'Feedback.txt'
+                      'upstream-versions.json'
+                      'license\OptiScaler-LICENSE.txt'
+                      'license\ReShade-LICENSE.txt'
+                      'payload\Bridge\NVIDIA-NGX-SDK-LICENSE.txt'
+                      'payload\OptiScaler\OptiScaler.dll'
+                      'payload\ReShade\reshade-shaders\Addons\renodx-genshin.addon64'
+                      'payload\default_config\Dx11FsrBridge.ini'
+                      'payload\default_config\OptiScaler.ini'
+                      'payload\default_config\ReShade.ini'
+                      'payload\default_config\ReShadePreset.ini'
+                      'payload\default_config\TextureLoader.ini'
+                      'payload\AMD\amd_fidelityfx_upscaler_dx12.dll'
+                      'payload\AMD\amd_fidelityfx_framegeneration_dx12.dll'
+                      'payload\TextureLoader\dstorage.dll'
+                      'payload\TextureLoader\dstoragecore.dll'
+                  )
+                  foreach ($relative in $required)
+                  {
+                      $path = Join-Path $out $relative
+                      if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or
+                          (Get-Item -LiteralPath $path).Length -eq 0)
+                      {
+                          throw "Missing or empty ZIP member: $relative"
+                      }
+                  }
+
+                  $versionFile = Join-Path $out 'Package-Version.txt'
+                  $version = (Get-Content -LiteralPath $versionFile -Raw -Encoding UTF8).Trim()
+                  if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or
+                      $archive.Name -cne "FSR-Bridge-Plugin.v$version.zip")
+                  {
+                      throw "ZIP name or Package-Version.txt mismatch: $($archive.Name) / $version"
+                  }
+                  if ($env:PUBLISH_RELEASE -eq 'true' -and $env:RELEASE_TAG -cnotin $version, "v$version")
+                  {
+                      throw "Release tag must be v$version or $version"
+                  }
+                  $general = $false
+                  $configVersions = @(
+                      foreach ($line in Get-Content -LiteralPath (Join-Path $out 'config.ini') -Encoding UTF8)
+                      {
+                          if ($line -match '^\s*\[([^\]]+)\]') { $general = $Matches[1] -eq 'General' }
+                          if ($general -and $line -match '^\s*Version\s*=\s*(.*)$') { $Matches[1].Trim() }
+                      }
+                  )
+                  if ($configVersions.Count -ne 1 -or $configVersions[0] -ne $version)
+                  {
+                      throw "Expected [General] Version = $version in config.ini"
+                  }
+
+                  $bridge = Join-Path $out 'payload\Bridge\Dx11FsrBridge.dll'
+                  $dlls = @(
+                      (Join-Path $out 'FSR-Bridge-Plugin.dll')
+                      $bridge
+                      (Join-Path $out 'payload\AntiPlayerMosaic\AntiPlayerMosaic.dll')
+                      (Join-Path $out 'payload\TextureLoader\TextureLoader.dll')
+                  )
+                  foreach ($dll in $dlls)
+                  {
+                      $actual = (Get-Item -LiteralPath $dll).VersionInfo.FileVersion
+                      if ($actual -ne "$version.0") { throw "Expected $version.0 in $dll, found '$actual'" }
+                      Write-Host "$dll FileVersion=$actual"
+                  }
+
+                  $bytes = [IO.File]::ReadAllBytes($bridge)
+                  $wide = [Text.Encoding]::Unicode.GetString($bytes)
+                  foreach ($key in @('FbUpscaleBackend', 'NgxRenderPreset', 'NgxDlssgMode', 'sl.interposer.dll'))
+                  {
+                      if (-not $wide.Contains($key)) { throw "Missing UTF-16 Bridge marker: $key" }
+                  }
+                  # 2026-12-27：D3D12SwapChainProxy.cpp 的 runtime= 是帧生成分支独有的窄字符串。
+                  # 只查 d3d12_proxy_fg 前缀也会命中 Dx11FsrBridge.cpp 的 OptiScaler 日志。
+                  if (-not [Text.Encoding]::ASCII.GetString($bytes).Contains('d3d12_proxy_fg runtime='))
+                  {
+                      throw 'Native FidelityFX Frame Generation missing from packaged Bridge'
+                  }
+
+                  foreach ($script in @('Install-FufuPlugin.lua', 'Install-FufuPlugin-Marketplace.lua'))
+                  {
+                      $path = Join-Path 'FufuGraphicsPlugin' $script
+                      if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or
+                          (Get-Item -LiteralPath $path).Length -eq 0)
+                      {
+                          throw "Missing or empty Lua installer: $path"
+                      }
+                  }
+                  "archive=dist/github-release/$($archive.Name)" >> $env:GITHUB_OUTPUT
+
+            - name: Upload verified ZIP and Lua installers
+              uses: actions/upload-artifact@v4
+              with:
+                  name: FSR-Bridge-Plugin
+                  if-no-files-found: error
+                  path: |
+                      ${{ steps.verify.outputs.archive }}
+                      FufuGraphicsPlugin/Install-FufuPlugin.lua
+                      FufuGraphicsPlugin/Install-FufuPlugin-Marketplace.lua
+
+    # 2026-12-27：只有发布步骤需要写权限，编译和上游下载始终使用只读令牌。
+    publish:
+        if: inputs.publish_release
+        needs: build
+        runs-on: windows-latest
+        permissions:
+            contents: write
+        steps:
+            - name: Download verified artifact
+              uses: actions/download-artifact@v4
+              with:
+                  name: FSR-Bridge-Plugin
+
+            - name: Publish release
+              uses: softprops/action-gh-release@v2
+              with:
+                  tag_name: ${{ inputs.release_tag }}
+                  target_commitish: ${{ github.sha }}
+                  body: ${{ inputs.release_notes }}
+                  generate_release_notes: false
+                  fail_on_unmatched_files: true
+                  files: |
+                      ${{ needs.build.outputs.archive }}
+                      FufuGraphicsPlugin/Install-FufuPlugin.lua
+                      FufuGraphicsPlugin/Install-FufuPlugin-Marketplace.lua

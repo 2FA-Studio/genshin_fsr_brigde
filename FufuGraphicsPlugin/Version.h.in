@@ -1,0 +1,6 @@
+#pragma once
+
+// 数字与字符串版本都由仓库根 Version.cmake 生成，避免资源版本与打包版本分离。
+#define FUFU_VERSION_COMMA @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@, \
+                           @PROJECT_VERSION_PATCH@,@PROJECT_VERSION_TWEAK@
+#define FUFU_VERSION_DOTTED "@PROJECT_VERSION@"

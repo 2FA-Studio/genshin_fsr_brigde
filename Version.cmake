@@ -5,10 +5,11 @@
 #        某个组件本次一行未改，版本号也照样跟着走。
 #  理由：任意两个组件搭配时，版本号一致即代表**同一批发版**。
 #
-#  自有组件（3 个，全部经本文件取版本）：
+#  自有组件（4 个，全部经本文件取版本）：
 #      Dx11FsrBridge       -> Dx11FsrBridge.dll
 #      AntiPlayerMosaic    -> AntiPlayerMosaic.dll
 #      TextureLoader       -> TextureLoader.dll
+#      FufuGraphicsPlugin  -> FSR-Bridge-Plugin.dll
 #  非自有（上游分发，**不参与**本规则）：OptiScaler / ReShade / 3dmigoto /
 #      DirectStorage / DLSS / FPS Unlocker —— 版本由
 #      `SharedResources/upstream-versions.json` 记录并由
